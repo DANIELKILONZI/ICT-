@@ -13,10 +13,11 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import brier_score_loss
+from quant_expansion.context import higher_features, macro_features, validate_macro
 
 TARGETS = (30, 50, 100)
 SIDES = (1, -1)
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 
 
 @dataclass(frozen=True)
@@ -31,13 +32,16 @@ class Config:
     min_trades: int = 100
     model: str = 'lightgbm'
     symbol: str = 'XAUUSD'
+    macro_enabled: bool = False
+    macro_max_age_hours: float = 6.0
 
     def __post_init__(self):
         if (self.minutes not in (5, 15) or self.target not in TARGETS or
                 self.horizon_hours not in (6, 12, 24, 48) or self.model not in ('lightgbm', 'logistic') or
                 not all(np.isfinite(x) for x in (self.cost, self.stop_atr, self.gap_atr, self.hurdle)) or
                 self.cost <= 0 or self.cost >= self.target or self.stop_atr <= 0 or
-                self.gap_atr < 0 or self.hurdle < 0 or self.min_trades < 1 or not self.symbol):
+                self.gap_atr < 0 or self.hurdle < 0 or self.min_trades < 1 or not self.symbol or
+                not isinstance(self.macro_enabled, bool) or not np.isfinite(self.macro_max_age_hours) or self.macro_max_age_hours <= 0):
             raise ValueError('Invalid configuration')
 
     @property
@@ -73,7 +77,7 @@ def closed_bars(d, c, now=None):
     return d.loc[d.time + pd.Timedelta(minutes=c.minutes) <= now].reset_index(drop=True)
 
 
-def features(d, c):
+def features(d, c, macro=None):
     """Features at bar close only. All rolling windows use observed bars, not future rows."""
     o, h, l, p = (d[k] for k in ('open', 'high', 'low', 'close'))
     tr = pd.concat([h-l, (h-p.shift()).abs(), (l-p.shift()).abs()], axis=1).max(axis=1)
@@ -97,6 +101,9 @@ def features(d, c):
     x['london'] = ((london.dt.hour>=8)&(london.dt.hour<11)).astype(float)
     x['new_york'] = ((ny.dt.hour>=8)&(ny.dt.hour<12)).astype(float)
     x['gap_minutes'] = d.time.diff().dt.total_seconds()/60/c.minutes
+    x = pd.concat([x, higher_features(d,c.minutes)], axis=1)
+    if c.macro_enabled:
+        x = pd.concat([x, macro_features(d,c.minutes,macro,c.macro_max_age_hours)],axis=1)
     return x.replace([np.inf,-np.inf],np.nan)
 
 
@@ -224,8 +231,8 @@ def passes(m,c):
             m['profit_factor'] is not None and m['profit_factor']>=1.25)
 
 
-def research(d,c,out):
-    x=features(d,c); n=len(d); H=c.horizon
+def research(d,c,out,macro=None):
+    x=features(d,c,macro); n=len(d); H=c.horizon
     cuts=[int(n*f) for f in (.45,.60,.75)]+[n]
     if cuts[0]<max(1000,5*H) or min(np.diff(cuts))<3*H:
         raise ValueError('Insufficient history; use months or years of M5/M15 data')
@@ -233,6 +240,12 @@ def research(d,c,out):
     dev=[]; records=[]; report={'version':VERSION,'config':asdict(c),'folds':[],'rows':n,
                     'data_sha256':hashlib.sha256(d.to_csv(index=False).encode()).hexdigest(),
                     'validated_until':(d.time.iloc[-1]+pd.Timedelta(minutes=c.minutes)).isoformat()}
+    report['complete_feature_rows']=int(x.notna().all(axis=1).sum())
+    report['feature_columns']=list(x.columns)
+    if c.macro_enabled:
+        m=validate_macro(macro)
+        m=m.loc[m.available_at <= d.time.iloc[-1]+pd.Timedelta(minutes=c.minutes)]
+        report['macro_sha256']=hashlib.sha256(m.to_csv(index=False).encode()).hexdigest()
     for start,end in zip(cuts[:-1],cuts[1:]):
         ca=start-int(n*.15)
         models=fit_models(x,labels,c,ca-H,ca,start-H)
@@ -258,7 +271,7 @@ def research(d,c,out):
     return report
 
 
-def scan(d,bundle,now=None):
+def scan(d,bundle,now=None,macro=None):
     """One paper observation per latest closed bar; no broker orders."""
     report=bundle['report']; c=Config(**report['config'])
     now=pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now)
@@ -270,9 +283,14 @@ def scan(d,bundle,now=None):
     t=d.time.iloc[-1]+pd.Timedelta(minutes=c.minutes)
     if t<=pd.Timestamp(report['validated_until']) or now-t>pd.Timedelta(minutes=2*c.minutes):
         return dict(result,reason='Stale feed or bar is not after research sample')
-    x=features(d,c).iloc[[-1]]
+    if c.macro_enabled and macro is None:
+        return dict(result,reason='Required macro feed unavailable')
+    try:
+        x=features(d,c,macro).iloc[[-1]]
+    except ValueError as exc:
+        return dict(result,reason='Context data rejected: '+str(exc))
     if list(x.columns)!=bundle['columns'] or x.isna().any().any():
-        return dict(result,reason='Feature history unavailable')
+        return dict(result,reason='Feature history or fresh complete H1/H4/macro context unavailable')
     prob=predict(bundle['models'],x); risk=float(x.atr.iloc[0])*c.stop_atr
     result['probabilities']={f'{"long" if s==1 else "short"}_{v}':float(p[0]) for (s,v),p in prob.items()}
     if any((s,c.target) not in prob for s in SIDES): return dict(result,reason='Required model unavailable')
@@ -320,28 +338,32 @@ def main():
     r.add_argument('--target',type=int,default=50); r.add_argument('--horizon-hours',type=int,default=24)
     r.add_argument('--model',choices=['lightgbm','logistic'],default='lightgbm'); r.add_argument('--symbol',default='XAUUSD')
     r.add_argument('--cutoff',required=True,help='Exclusive UTC cutoff for research bars; freeze before testing')
+    r.add_argument('--macro-csv',help='Optional point-in-time DXY/US10Y history')
+    r.add_argument('--macro-max-age-hours',type=float,default=6.0)
     s=sub.add_parser('scan'); s.add_argument('--csv',required=True); s.add_argument('--bundle',required=True)
     m=sub.add_parser('export-mt5'); m.add_argument('--symbol',default='XAUUSD'); m.add_argument('--minutes',type=int,default=15)
     m.add_argument('--start',required=True,help='UTC date YYYY-MM-DD'); m.add_argument('--out',required=True)
     w=sub.add_parser('monitor'); w.add_argument('--bundle',required=True); w.add_argument('--poll',type=int,default=15)
+    s.add_argument('--macro-csv'); w.add_argument('--macro-csv')
     a=p.parse_args()
     if a.cmd=='research':
-        c=Config(minutes=a.minutes,cost=a.cost,target=a.target,horizon_hours=a.horizon_hours,model=a.model,symbol=a.symbol)
+        c=Config(minutes=a.minutes,cost=a.cost,target=a.target,horizon_hours=a.horizon_hours,model=a.model,symbol=a.symbol,macro_enabled=a.macro_csv is not None,macro_max_age_hours=a.macro_max_age_hours)
         d=closed_bars(validate_bars(pd.read_csv(a.csv),c),c)
         cutoff=pd.Timestamp(a.cutoff,tz='UTC'); d=d.loc[d.time+pd.Timedelta(minutes=c.minutes)<cutoff].reset_index(drop=True)
-        result=research(d,c,a.out)
+        result=research(d,c,a.out,pd.read_csv(a.macro_csv) if a.macro_csv else None)
     elif a.cmd=='export-mt5':
         d=mt5_bars(Config(minutes=a.minutes,symbol=a.symbol),a.start); d.to_csv(a.out,index=False); result={'rows':len(d),'path':a.out}
     else:
         bundle=joblib.load(a.bundle) # load only your own trusted local research artifact
-        if a.cmd=='scan': result=scan(pd.read_csv(a.csv),bundle)
+        if a.cmd=='scan': result=scan(pd.read_csv(a.csv),bundle,macro=pd.read_csv(a.macro_csv) if a.macro_csv else None)
         else:
             c=Config(**bundle['report']['config']); last=None
             if a.poll<5: raise ValueError('Poll must be >=5 seconds')
             while True:
                 try:
-                    d,quote=mt5_bars(c,(pd.Timestamp.now(tz='UTC')-pd.Timedelta(days=14)).strftime('%Y-%m-%d'),with_quote=True)
-                    result=quote_guard(scan(d,bundle),quote,c); key=(d.time.iloc[-1],result['decision'],result.get('reason'))
+                    d,quote=mt5_bars(c,(pd.Timestamp.now(tz='UTC')-pd.Timedelta(days=30)).strftime('%Y-%m-%d'),with_quote=True)
+                    macro=pd.read_csv(a.macro_csv) if a.macro_csv else None
+                    result=quote_guard(scan(d,bundle,macro=macro),quote,c); key=(d.time.iloc[-1],result['decision'],result.get('reason'))
                     if key!=last: print(json.dumps(result,allow_nan=False),flush=True); last=key
                 except Exception as exc:
                     print(json.dumps({'decision':'WAIT','reason':str(exc)}),flush=True)
